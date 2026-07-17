@@ -30,6 +30,12 @@ def load_passwords():
         res = subprocess.run(["sops", "-d", SOPS_FILE], capture_output=True, text=True, check=True)
         return yaml.safe_load(res.stdout) or {}
     except subprocess.CalledProcessError as e:
+        if "sops metadata not found" in e.stderr:
+            try:
+                with open(SOPS_FILE, "r") as f:
+                    return yaml.safe_load(f) or {}
+            except Exception:
+                pass
         print(f"Error decrypting passwords: {e.stderr}", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
@@ -49,19 +55,25 @@ def find_sops_config(sops_file):
     return None
 
 def save_passwords(data):
+    fd, temp_path = tempfile.mkstemp(suffix=".yaml")
     try:
-        # Write unencrypted first, then encrypt in place
-        with open(SOPS_FILE, "w") as f:
+        with os.fdopen(fd, "w") as f:
             yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
         config_path = find_sops_config(SOPS_FILE)
         cmd = ["sops"]
         if config_path:
             cmd += ["--config", config_path]
-        cmd += ["--encrypt", "--in-place", SOPS_FILE]
-        subprocess.run(cmd, check=True)
+        cmd += ["--encrypt", temp_path]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        with open(SOPS_FILE, "w") as f:
+            f.write(res.stdout)
     except Exception as e:
-        print(f"Error saving passwords: {e}", file=sys.stderr)
+        err_msg = getattr(e, "stderr", str(e))
+        print(f"Error saving passwords: {err_msg}", file=sys.stderr)
         sys.exit(1)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
 def get_key(d, path_parts):
     curr = d
