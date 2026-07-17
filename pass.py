@@ -36,12 +36,29 @@ def load_passwords():
         print(f"Error loading YAML: {e}", file=sys.stderr)
         sys.exit(1)
 
+def find_sops_config(sops_file):
+    curr = os.path.abspath(os.path.dirname(sops_file))
+    while True:
+        candidate = os.path.join(curr, ".sops.yaml")
+        if os.path.exists(candidate):
+            return candidate
+        parent = os.path.dirname(curr)
+        if parent == curr:
+            break
+        curr = parent
+    return None
+
 def save_passwords(data):
     try:
         # Write unencrypted first, then encrypt in place
         with open(SOPS_FILE, "w") as f:
             yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
-        subprocess.run(["sops", "--encrypt", "--in-place", SOPS_FILE], check=True)
+        config_path = find_sops_config(SOPS_FILE)
+        cmd = ["sops"]
+        if config_path:
+            cmd += ["--config", config_path]
+        cmd += ["--encrypt", "--in-place", SOPS_FILE]
+        subprocess.run(cmd, check=True)
     except Exception as e:
         print(f"Error saving passwords: {e}", file=sys.stderr)
         sys.exit(1)
