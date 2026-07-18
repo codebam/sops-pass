@@ -55,7 +55,8 @@ def find_sops_config(sops_file):
     return None
 
 def save_passwords(data):
-    fd, temp_path = tempfile.mkstemp(suffix=".yaml")
+    target_dir = os.path.dirname(os.path.abspath(SOPS_FILE))
+    fd, temp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_", suffix=".yaml")
     try:
         with os.fdopen(fd, "w") as f:
             yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
