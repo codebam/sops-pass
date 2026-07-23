@@ -6,6 +6,7 @@ import secrets
 import string
 import getpass
 import tempfile
+import json
 from urllib.parse import urlparse, parse_qs
 
 # Ensure SOPS_AGE_KEY_FILE is set if key files exist
@@ -54,27 +55,114 @@ def find_sops_config(sops_file):
         curr = parent
     return None
 
-def save_passwords(data):
+def get_sops_age_recipient():
+    if "SOPS_AGE_RECIPIENTS" in os.environ:
+        return os.environ["SOPS_AGE_RECIPIENTS"]
+    key_file = os.environ.get("SOPS_AGE_KEY_FILE")
+    if key_file and os.path.exists(key_file):
+        try:
+            with open(key_file, "r") as f:
+                for line in f:
+                    if "public key:" in line:
+                        return line.split(":", 1)[1].strip()
+        except Exception:
+            pass
+        try:
+            res = subprocess.run(["age-keygen", "-y", key_file], capture_output=True, text=True, check=True)
+            if res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            pass
+    return None
+
+def init_sops_file():
     target_dir = os.path.dirname(os.path.abspath(SOPS_FILE))
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_", suffix=".yaml")
     try:
         with os.fdopen(fd, "w") as f:
-            yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+            yaml.dump({}, f)
         config_path = find_sops_config(SOPS_FILE)
         cmd = ["sops"]
         if config_path:
             cmd += ["--config", config_path]
-        cmd += ["--encrypt", temp_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        with open(SOPS_FILE, "w") as f:
-            f.write(res.stdout)
+        else:
+            recipient = get_sops_age_recipient()
+            if recipient:
+                cmd += ["--age", recipient]
+        cmd += ["--encrypt", "--output", SOPS_FILE, temp_path]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
     except Exception as e:
         err_msg = getattr(e, "stderr", str(e))
-        print(f"Error saving passwords: {err_msg}", file=sys.stderr)
+        print(f"Error initializing SOPS file: {err_msg}", file=sys.stderr)
         sys.exit(1)
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+def save_sops_key(path_parts, value):
+    if not os.path.exists(SOPS_FILE):
+        init_sops_file()
+    index = "".join([f"[{json.dumps(p)}]" for p in path_parts])
+    config_path = find_sops_config(SOPS_FILE)
+    cmd = ["sops"]
+    if config_path:
+        cmd += ["--config", config_path]
+    cmd += ["set", "--value-stdin", SOPS_FILE, index]
+    try:
+        subprocess.run(cmd, input=json.dumps(value), capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as e:
+        if "sops metadata not found" in e.stderr:
+            config_path = find_sops_config(SOPS_FILE)
+            enc_cmd = ["sops"]
+            if config_path:
+                enc_cmd += ["--config", config_path]
+            enc_cmd += ["--encrypt", "--in-place", SOPS_FILE]
+            subprocess.run(enc_cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, input=json.dumps(value), capture_output=True, text=True, check=True)
+        else:
+            print(f"Error saving password: {e.stderr}", file=sys.stderr)
+            sys.exit(1)
+    except Exception as e:
+        print(f"Error saving password: {e}", file=sys.stderr)
+        sys.exit(1)
+
+def unset_sops_key(data, path_parts):
+    if not os.path.exists(SOPS_FILE):
+        return
+    parents = []
+    curr = data
+    for p in path_parts:
+        if not isinstance(curr, dict) or p not in curr:
+            return
+        parents.append((curr, p))
+        curr = curr[p]
+    
+    target_parts = list(path_parts)
+    for i in range(len(parents) - 1, -1, -1):
+        parent_dict, key = parents[i]
+        if len(parent_dict) == 1:
+            if i > 0:
+                target_parts.pop()
+        else:
+            break
+            
+    index = "".join([f"[{json.dumps(p)}]" for p in target_parts])
+    config_path = find_sops_config(SOPS_FILE)
+    cmd = ["sops"]
+    if config_path:
+        cmd += ["--config", config_path]
+    cmd += ["unset", SOPS_FILE, index]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as e:
+        print(f"Error removing key: {e.stderr}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"Error removing key: {e}", file=sys.stderr)
+        sys.exit(1)
+
 
 def get_key(d, path_parts):
     curr = d
@@ -83,29 +171,6 @@ def get_key(d, path_parts):
             return None
         curr = curr[p]
     return curr
-
-def set_key(d, path_parts, value):
-    curr = d
-    for p in path_parts[:-1]:
-        curr = curr.setdefault(p, {})
-    curr[path_parts[-1]] = value
-
-def delete_key(d, path_parts):
-    def rec_delete(curr, parts):
-        if not parts:
-            return True
-        p = parts[0]
-        if p not in curr:
-            return False
-        if len(parts) == 1:
-            del curr[p]
-            return len(curr) == 0
-        else:
-            should_delete_parent = rec_delete(curr[p], parts[1:])
-            if should_delete_parent:
-                del curr[p]
-            return len(curr) == 0
-    rec_delete(d, path_parts)
 
 def print_tree(d, prefix=""):
     if not isinstance(d, dict):
@@ -177,8 +242,7 @@ def insert_command(path, multiline=False, force=False):
             sys.exit(1)
         val = p1
         
-    set_key(data, parts, val)
-    save_passwords(data)
+    save_sops_key(parts, val)
     print(f"Inserted entry for {path}")
 
 def generate_command(path, length=25, no_symbols=False, clip=False, force=False):
@@ -196,8 +260,7 @@ def generate_command(path, length=25, no_symbols=False, clip=False, force=False)
         chars += "!@#$%^&*()-_=+[]{}|;:,.<>?"
     password = "".join(secrets.choice(chars) for _ in range(length))
     
-    set_key(data, parts, password)
-    save_passwords(data)
+    save_sops_key(parts, password)
     print(f"Generated password for {path}")
     if clip:
         copy_to_clipboard(password)
@@ -223,8 +286,7 @@ def rm_command(path, recursive=False, force=False):
             print("Cancelled.")
             return
             
-    delete_key(data, parts)
-    save_passwords(data)
+    unset_sops_key(data, parts)
     print(f"Removed {path}")
 
 def edit_command(path):
@@ -248,8 +310,7 @@ def edit_command(path):
         with open(temp_name, "r") as tf:
             new_content = tf.read()
         if new_content != initial_content:
-            set_key(data, parts, new_content)
-            save_passwords(data)
+            save_sops_key(parts, new_content)
             print(f"Updated {path}")
         else:
             print("No changes made.")
