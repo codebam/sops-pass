@@ -15,12 +15,24 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgsFor.${system};
+          python = pkgs.python3.withPackages (ps: [ ps.pyyaml ps.pyotp ]);
         in
         {
-          default = pkgs.writeScriptBin "pass" ''
-            #!${pkgs.python3.withPackages (ps: [ ps.pyyaml ps.pyotp ])}/bin/python3
-            ${builtins.readFile ./pass.py}
-          '';
+          default = pkgs.stdenvNoCC.mkDerivation {
+            pname = "sops-pass";
+            version = "0.1.0";
+            src = ./pass.py;
+            dontUnpack = true;
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            installPhase = ''
+              mkdir -p $out/bin
+              printf '#!%s/bin/python3\n' "${python}" > $out/bin/pass
+              cat "$src" >> $out/bin/pass
+              chmod +x $out/bin/pass
+              wrapProgram $out/bin/pass \
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.sops pkgs.age ]}"
+            '';
+          };
         });
 
       devShells = forAllSystems (system:
@@ -32,6 +44,7 @@
             packages = [
               (pkgs.python3.withPackages (ps: [ ps.pyyaml ps.pyotp ]))
               pkgs.sops
+              pkgs.age
             ];
           };
         });
