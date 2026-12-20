@@ -40,6 +40,21 @@ def format_value(val):
     return "" if val is None else str(val)
 
 
+def check_plaintext_fallback():
+    if os.environ.get("SOPS_PASS_ALLOW_PLAINTEXT") != "1":
+        print(
+            f"Error: {SOPS_FILE} has no valid SOPS metadata; refusing to use it as a plaintext password store. "
+            "Set SOPS_PASS_ALLOW_PLAINTEXT=*** to allow this explicitly.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(
+        f"WARNING: {SOPS_FILE} has no valid SOPS metadata; using it as a plaintext password store "
+        "because SOPS_PASS_ALLOW_PLAINTEXT=*** is set.",
+        file=sys.stderr,
+    )
+
+
 def load_passwords():
     if not os.path.exists(SOPS_FILE):
         return {}
@@ -48,6 +63,7 @@ def load_passwords():
         data = yaml.safe_load(res.stdout)
     except subprocess.CalledProcessError as e:
         if "sops metadata not found" in e.stderr:
+            check_plaintext_fallback()
             try:
                 with open(SOPS_FILE, "r") as f:
                     data = yaml.safe_load(f)
@@ -188,6 +204,7 @@ def save_sops_key(path_parts, value):
         subprocess.run(cmd, input=payload, capture_output=True, text=True, check=True)
     except subprocess.CalledProcessError as e:
         if "sops metadata not found" in e.stderr:
+            check_plaintext_fallback()
             try:
                 encrypt_plaintext_file()
                 subprocess.run(cmd, input=payload, capture_output=True, text=True, check=True)
@@ -233,6 +250,7 @@ def unset_sops_key(data, path_parts):
         subprocess.run(cmd, capture_output=True, text=True, check=True)
     except subprocess.CalledProcessError as e:
         if "sops metadata not found" in e.stderr:
+            check_plaintext_fallback()
             try:
                 encrypt_plaintext_file()
                 subprocess.run(cmd, capture_output=True, text=True, check=True)
