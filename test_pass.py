@@ -1,9 +1,12 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -228,6 +231,171 @@ class TestPasswordStoreLoading(unittest.TestCase):
         self.assertIn("SOPS_PASS_ALLOW_PLAINTEXT=***", stderr.getvalue())
         self.assertEqual(plaintext, self.read_store())
         self.assertEqual(1, run_mock.call_count)
+
+
+class TestEditCommand(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.store_path = self.root / "passwords.yaml"
+        self.store_path.write_text("encrypted placeholder\n", encoding="utf-8")
+        self.record_path = self.root / "editor-record.json"
+        self.alias_path = self.root / "editor-alias"
+        self.symlink_target = self.root / "symlink-target"
+        self.saved_values = []
+        self.real_subprocess_run = subprocess.run
+        self.real_isdir = os.path.isdir
+
+        self.editor_path = self.root / "fake_editor.py"
+        self.editor_path.write_text(
+            """import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+path = Path(sys.argv[1])
+record = {
+    "path": str(path),
+    "contents": path.read_text(encoding="utf-8"),
+    "dir_mode": stat.S_IMODE(path.parent.stat().st_mode),
+    "file_mode": stat.S_IMODE(path.stat().st_mode),
+}
+Path(os.environ["FAKE_EDITOR_RECORD"]).write_text(
+    json.dumps(record), encoding="utf-8"
+)
+mode = os.environ["FAKE_EDITOR_MODE"]
+if mode in {"success", "failure"}:
+    os.link(path, os.environ["FAKE_EDITOR_ALIAS"])
+    contents = "new-secret" if mode == "success" else "failed-secret"
+    path.write_text(contents, encoding="utf-8")
+    if mode == "failure":
+        raise SystemExit(7)
+elif mode == "symlink":
+    path.unlink()
+    path.symlink_to(os.environ["FAKE_EDITOR_SYMLINK_TARGET"])
+""",
+            encoding="utf-8",
+        )
+
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        sops_file_patcher = mock.patch.object(
+            pass_store, "SOPS_FILE", str(self.store_path)
+        )
+        sops_file_patcher.start()
+        self.addCleanup(sops_file_patcher.stop)
+        config_patcher = mock.patch.object(
+            pass_store, "find_sops_config", return_value=None
+        )
+        config_patcher.start()
+        self.addCleanup(config_patcher.stop)
+        tempdir_patcher = mock.patch.object(
+            pass_store.tempfile, "tempdir", self.temp_dir.name
+        )
+        tempdir_patcher.start()
+        self.addCleanup(tempdir_patcher.stop)
+        isdir_patcher = mock.patch.object(
+            pass_store.os.path, "isdir", side_effect=self._isdir
+        )
+        isdir_patcher.start()
+        self.addCleanup(isdir_patcher.stop)
+        run_patcher = mock.patch.object(
+            pass_store.subprocess, "run", side_effect=self._run_command
+        )
+        self.run_mock = run_patcher.start()
+        self.addCleanup(run_patcher.stop)
+
+    def _isdir(self, path):
+        if path == "/dev/shm":
+            return False
+        return self.real_isdir(path)
+
+    def _run_command(self, command, *args, **kwargs):
+        if command[:2] == ["sops", "-d"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="account: old-secret\n", stderr=""
+            )
+        if command[:2] == ["sops", "set"]:
+            self.saved_values.append(json.loads(kwargs["input"]))
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        return self.real_subprocess_run(command, *args, **kwargs)
+
+    def prepare_editor(self, mode):
+        os.environ.update(
+            {
+                "EDITOR": shlex.join([sys.executable, str(self.editor_path)]),
+                "FAKE_EDITOR_MODE": mode,
+                "FAKE_EDITOR_RECORD": str(self.record_path),
+                "FAKE_EDITOR_ALIAS": str(self.alias_path),
+                "FAKE_EDITOR_SYMLINK_TARGET": str(self.symlink_target),
+            }
+        )
+
+    def read_editor_record(self):
+        return json.loads(self.record_path.read_text(encoding="utf-8"))
+
+    def assert_zeroed_alias(self, expected_contents):
+        observed = self.alias_path.read_bytes()
+        self.assertEqual(len(expected_contents.encode("utf-8")), len(observed))
+        self.assertEqual(b"\0" * len(observed), observed)
+
+    def test_success_uses_private_file_and_zeroes_before_unlink(self):
+        self.prepare_editor("success")
+        stdout = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout):
+            pass_store.edit_command("account")
+
+        record = self.read_editor_record()
+        temp_path = Path(record["path"])
+        self.assertEqual("old-secret", record["contents"])
+        self.assertEqual(0o700, record["dir_mode"])
+        self.assertEqual(0o600, record["file_mode"])
+        self.assertNotEqual(self.root, temp_path.parent)
+        self.assertEqual(["new-secret"], self.saved_values)
+        self.assertIn("Updated account", stdout.getvalue())
+        self.assertFalse(os.path.lexists(temp_path))
+        self.assertFalse(temp_path.parent.exists())
+        self.assert_zeroed_alias("new-secret")
+
+    def test_editor_failure_still_zeroes_and_unlinks_before_error(self):
+        self.prepare_editor("failure")
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                pass_store.edit_command("account")
+
+        self.assertEqual(1, raised.exception.code)
+        self.assertIn("status 7", stderr.getvalue())
+        self.assertEqual([], self.saved_values)
+        temp_path = Path(self.read_editor_record()["path"])
+        self.assertFalse(os.path.lexists(temp_path))
+        self.assertFalse(temp_path.parent.exists())
+        self.assert_zeroed_alias("failed-secret")
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "requires O_NOFOLLOW")
+    def test_reopen_refuses_symlink_planted_by_editor(self):
+        self.symlink_target.write_text("must-not-be-read", encoding="utf-8")
+        self.prepare_editor("symlink")
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                pass_store.edit_command("account")
+
+        self.assertEqual(1, raised.exception.code)
+        self.assertIn("temporary", stderr.getvalue().lower())
+        self.assertEqual([], self.saved_values)
+        self.assertEqual(
+            "must-not-be-read", self.symlink_target.read_text(encoding="utf-8")
+        )
+        temp_path = Path(self.read_editor_record()["path"])
+        self.assertFalse(os.path.lexists(temp_path))
+        self.assertFalse(temp_path.parent.exists())
 
 
 if __name__ == "__main__":

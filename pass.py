@@ -457,28 +457,72 @@ def edit_command(path):
         editor_cmd = ["hx"]
 
     tmp_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
-    with tempfile.NamedTemporaryFile(dir=tmp_dir, suffix=".tmp", mode="w+", delete=False) as tf:
-        tf.write(initial_content)
-        temp_name = tf.name
+    temp_dir = tempfile.mkdtemp(prefix="sops-pass-", dir=tmp_dir)
+    temp_name = None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    def open_temp_no_follow(flags):
+        if temp_name is None:
+            raise OSError("Temporary edit file has not been created")
+        if not nofollow and os.path.islink(temp_name):
+            raise OSError("Refusing to follow a symbolic link")
+        return os.open(temp_name, flags | nofollow)
 
     try:
-        subprocess.run(editor_cmd + [temp_name], check=True)
-        with open(temp_name, "r") as tf:
-            new_content = tf.read()
+        os.chmod(temp_dir, 0o700)
+        fd, temp_name = tempfile.mkstemp(dir=temp_dir, suffix=".tmp")
+        with os.fdopen(fd, "w+") as tf:
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(initial_content)
+
+        try:
+            subprocess.run(editor_cmd + [temp_name], check=True)
+        except FileNotFoundError:
+            print(f"Error: Editor not found: {editor_cmd[0]}", file=sys.stderr)
+            sys.exit(1)
+        except subprocess.CalledProcessError as e:
+            print(f"Error: Editor exited with status {e.returncode}.", file=sys.stderr)
+            sys.exit(1)
+
+        try:
+            fd = open_temp_no_follow(os.O_RDONLY)
+            with os.fdopen(fd, "r") as tf:
+                new_content = tf.read()
+        except OSError as e:
+            print(f"Error reading temporary edit file safely: {e}", file=sys.stderr)
+            sys.exit(1)
+
         if new_content != initial_content:
             save_sops_key(parts, new_content)
             print(f"Updated {path}")
         else:
             print("No changes made.")
-    except FileNotFoundError:
-        print(f"Error: Editor not found: {editor_cmd[0]}", file=sys.stderr)
-        sys.exit(1)
-    except subprocess.CalledProcessError as e:
-        print(f"Error: Editor exited with status {e.returncode}.", file=sys.stderr)
-        sys.exit(1)
     finally:
-        if os.path.exists(temp_name):
-            os.remove(temp_name)
+        if temp_name is not None:
+            try:
+                fd = open_temp_no_follow(os.O_WRONLY)
+                try:
+                    remaining = os.fstat(fd).st_size
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    zeroes = b"\0" * (64 * 1024)
+                    while remaining:
+                        written = os.write(fd, zeroes[: min(remaining, len(zeroes))])
+                        if written == 0:
+                            raise OSError("Could not zero temporary edit file")
+                        remaining -= written
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+        try:
+            os.rmdir(temp_dir)
+        except OSError:
+            pass
 
 
 def otp_command(path):
