@@ -1,7 +1,10 @@
+import hashlib
+import locale
 import os
 import sys
 import subprocess
 import shlex
+import threading
 import yaml
 import secrets
 import string
@@ -30,6 +33,7 @@ if (
 SOPS_FILE = os.environ.get("SOPS_PASS_FILE") or "/etc/nixos/secrets/passwords.enc.yaml"
 
 _MISSING = object()
+CLIPBOARD_CLEAR_DELAY_SECONDS = 30
 
 
 def parse_path(path):
@@ -306,6 +310,49 @@ def print_tree(d, prefix=""):
             print_tree(d[k], next_prefix)
 
 
+def _clear_clipboard_if_unchanged(expected_digest):
+    """Compare clipboard bytes before clearing; the check and clear are not atomic."""
+    try:
+        pasted = subprocess.run(
+            ["wl-paste", "--no-newline"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        print(f"Warning: clipboard auto-clear could not read with wl-paste: {e}", file=sys.stderr)
+        return
+
+    matches = hashlib.sha256(pasted.stdout).digest() == expected_digest
+    del pasted
+    if not matches:
+        return
+
+    try:
+        subprocess.run(
+            ["wl-copy", "--clear"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        print(f"Warning: clipboard auto-clear failed with wl-copy: {e}", file=sys.stderr)
+
+
+def _schedule_clipboard_clear(text_to_copy):
+    # Retain only a digest in the timer, not the password itself.
+    encoding = locale.getpreferredencoding(False)
+    expected_digest = hashlib.sha256(text_to_copy.encode(encoding)).digest()
+    timer = threading.Timer(
+        CLIPBOARD_CLEAR_DELAY_SECONDS,
+        _clear_clipboard_if_unchanged,
+        args=(expected_digest,),
+    )
+    # A non-daemon timer lets the one-shot CLI live long enough to perform the clear.
+    timer.daemon = False
+    timer.start()
+
+
 def copy_to_clipboard(text):
     # Strip trailing newline for clipboard comfort
     lines = format_value(text).splitlines()
@@ -313,6 +360,11 @@ def copy_to_clipboard(text):
     for cmd in [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]:
         try:
             subprocess.run(cmd, input=text_to_copy, text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if cmd[0] == "wl-copy":
+                try:
+                    _schedule_clipboard_clear(text_to_copy)
+                except Exception as e:
+                    print(f"Warning: could not schedule clipboard auto-clear: {e}", file=sys.stderr)
             print("Copied first line of password to clipboard.")
             return True
         except Exception:
