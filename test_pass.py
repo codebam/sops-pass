@@ -8,7 +8,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -396,6 +399,217 @@ elif mode == "symlink":
         temp_path = Path(self.read_editor_record()["path"])
         self.assertFalse(os.path.lexists(temp_path))
         self.assertFalse(temp_path.parent.exists())
+
+
+class TestClipboard(unittest.TestCase):
+    class ManualTimer:
+        def __init__(self, interval, function, args=None, kwargs=None):
+            self.interval = interval
+            self.function = function
+            self.args = args or ()
+            self.kwargs = kwargs or {}
+            self.daemon = False
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+        def fire(self):
+            if not self.started:
+                raise AssertionError("timer callback ran before the timer was started")
+            self.function(*self.args, **self.kwargs)
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.clipboard_path = self.root / "clipboard"
+        self.events_path = self.root / "events"
+        self.timers = []
+
+        tool = f"""#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["FAKE_CLIPBOARD_ROOT"])
+clipboard = root / "clipboard"
+events = root / "events"
+name = Path(sys.argv[0]).name
+if name == "wl-copy":
+    if "--clear" in sys.argv[1:]:
+        if os.environ.get("FAKE_WL_COPY_CLEAR_FAIL") == "1":
+            raise SystemExit(7)
+        clipboard.write_bytes(b"")
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write("clear\\n")
+    else:
+        clipboard.write_bytes(sys.stdin.buffer.read())
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write("copy\\n")
+elif name == "wl-paste":
+    with events.open("a", encoding="utf-8") as stream:
+        stream.write("paste\\n")
+    if os.environ.get("FAKE_WL_PASTE_FAIL") == "1":
+        raise SystemExit(8)
+    sys.stdout.buffer.write(clipboard.read_bytes() if clipboard.exists() else b"")
+"""
+        for name in ("wl-copy", "wl-paste"):
+            path = self.bin_dir / name
+            path.write_text(tool, encoding="utf-8")
+            path.chmod(0o755)
+
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "FAKE_CLIPBOARD_ROOT": str(self.root),
+                "PATH": str(self.bin_dir),
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("FAKE_WL_COPY_CLEAR_FAIL", None)
+        os.environ.pop("FAKE_WL_PASTE_FAIL", None)
+        threading_patcher = mock.patch.object(
+            pass_store,
+            "threading",
+            SimpleNamespace(Timer=self.timer_factory),
+            create=True,
+        )
+        threading_patcher.start()
+        self.addCleanup(threading_patcher.stop)
+
+    def timer_factory(self, interval, function, args=None, kwargs=None):
+        timer = self.ManualTimer(interval, function, args, kwargs)
+        self.timers.append(timer)
+        return timer
+
+    def copy(self, text="hunter2\nignored-second-line"):
+        stdout = io.StringIO()
+        with mock.patch.object(
+            pass_store,
+            "CLIPBOARD_CLEAR_DELAY_SECONDS",
+            0.05,
+            create=True,
+        ), contextlib.redirect_stdout(stdout):
+            result = pass_store.copy_to_clipboard(text)
+        self.assertTrue(result)
+        self.assertIn("Copied first line", stdout.getvalue())
+        self.assertEqual(b"hunter2", self.clipboard_path.read_bytes())
+
+    def events(self):
+        if not self.events_path.exists():
+            return []
+        return self.events_path.read_text(encoding="utf-8").splitlines()
+
+    def test_default_clear_delay_is_30_seconds(self):
+        self.assertEqual(30, pass_store.CLIPBOARD_CLEAR_DELAY_SECONDS)
+
+    def test_clear_fires_after_shortened_delay_when_content_is_unchanged(self):
+        self.copy()
+
+        self.assertEqual(1, len(self.timers))
+        timer = self.timers[0]
+        self.assertEqual(0.05, timer.interval)
+        self.assertTrue(timer.started)
+        self.assertEqual(32, len(timer.args[0]))
+        self.assertNotIn(b"hunter2", timer.args[0])
+        self.assertEqual(["copy"], self.events())
+
+        timer.fire()
+
+        self.assertEqual(["copy", "paste", "clear"], self.events())
+        self.assertEqual(b"", self.clipboard_path.read_bytes())
+
+    def test_real_timer_clears_after_shortened_delay(self):
+        stdout = io.StringIO()
+        with mock.patch.object(
+            pass_store,
+            "threading",
+            threading,
+        ), mock.patch.object(
+            pass_store,
+            "CLIPBOARD_CLEAR_DELAY_SECONDS",
+            0.05,
+        ), contextlib.redirect_stdout(stdout):
+            result = pass_store.copy_to_clipboard("hunter2")
+
+        self.assertTrue(result)
+        deadline = time.monotonic() + 2
+        while self.events() != ["copy", "paste", "clear"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        self.assertEqual(["copy", "paste", "clear"], self.events())
+        self.assertEqual(b"", self.clipboard_path.read_bytes())
+
+    def test_clear_does_not_fire_when_clipboard_content_changed(self):
+        self.copy()
+        self.clipboard_path.write_bytes(b"copied elsewhere")
+
+        self.assertEqual(1, len(self.timers))
+        self.timers[0].fire()
+
+        self.assertEqual(["copy", "paste"], self.events())
+        self.assertEqual(b"copied elsewhere", self.clipboard_path.read_bytes())
+
+    def test_missing_wl_paste_warns_without_breaking_copy(self):
+        self.copy()
+        (self.bin_dir / "wl-paste").unlink()
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            self.timers[0].fire()
+
+        self.assertIn("Warning", stderr.getvalue())
+        self.assertIn("wl-paste", stderr.getvalue())
+        self.assertNotIn("hunter2", stderr.getvalue())
+        self.assertEqual(["copy"], self.events())
+        self.assertEqual(b"hunter2", self.clipboard_path.read_bytes())
+
+    def test_wl_paste_failure_warns_without_breaking_copy(self):
+        self.copy()
+        os.environ["FAKE_WL_PASTE_FAIL"] = "1"
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            self.timers[0].fire()
+
+        self.assertIn("Warning", stderr.getvalue())
+        self.assertIn("wl-paste", stderr.getvalue())
+        self.assertNotIn("hunter2", stderr.getvalue())
+        self.assertEqual(["copy", "paste"], self.events())
+        self.assertEqual(b"hunter2", self.clipboard_path.read_bytes())
+
+    def test_wl_copy_clear_failure_warns_without_breaking_copy(self):
+        self.copy()
+        os.environ["FAKE_WL_COPY_CLEAR_FAIL"] = "1"
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            self.timers[0].fire()
+
+        self.assertIn("Warning", stderr.getvalue())
+        self.assertIn("wl-copy", stderr.getvalue())
+        self.assertNotIn("hunter2", stderr.getvalue())
+        self.assertEqual(["copy", "paste"], self.events())
+        self.assertEqual(b"hunter2", self.clipboard_path.read_bytes())
+
+    def test_missing_wl_copy_warns_without_breaking_copy(self):
+        self.copy()
+        (self.bin_dir / "wl-copy").unlink()
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            self.timers[0].fire()
+
+        self.assertIn("Warning", stderr.getvalue())
+        self.assertIn("wl-copy", stderr.getvalue())
+        self.assertNotIn("hunter2", stderr.getvalue())
+        self.assertEqual(["copy", "paste"], self.events())
+        self.assertEqual(b"hunter2", self.clipboard_path.read_bytes())
 
 
 if __name__ == "__main__":
